@@ -1,0 +1,11 @@
+[package]
+name = "rust-ollama-rat"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+crossterm = "0.29.0"
+dirs = "7.0.0"
+jsonc-parser = { version = "0.34.0", features = ["cst"] }
+ratatui = "0.30.2"
