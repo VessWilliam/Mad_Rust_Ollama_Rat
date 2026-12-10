@@ -1,12 +1,16 @@
+use super::helper::program;
+use crate::{
+    constant::{MODEL, OLLAMA_ADDR},
+    jobs::Job,
+    platform::install_command,
+};
+use anyhow::{Context, Result};
 use std::{
     ffi::OsStr,
     net::{TcpStream, ToSocketAddrs},
     process::Command,
     time::Duration,
 };
-
-use super::helper::program;
-use crate::constant::{MODEL, OLLAMA_ADDR};
 
 pub fn model_installed() -> bool {
     let ollama = match program() {
@@ -71,4 +75,26 @@ pub fn version_of(program: impl AsRef<OsStr>) -> Option<String> {
     }
 
     fallback
+}
+
+pub fn install_job(pass: Option<String>) -> Result<Job> {
+    Job::start(
+        install_command(),
+        "Installing olllama",
+        "Ollama installed. Next: Download Qwen Model",
+        pass.map(|p| format!("{p}\n")),
+    )
+}
+
+pub fn download_job() -> Result<Job> {
+    let ollama = program().context("Ollama not found. Run Install Ollama first.")?;
+    let mut cmd = Command::new(ollama);
+    cmd.args(["pull", MODEL]);
+
+    Job::start(
+        cmd,
+        &format!("Downloading {MODEL}"),
+        &format!("{MODEL} downloaded"),
+        None,
+    )
 }

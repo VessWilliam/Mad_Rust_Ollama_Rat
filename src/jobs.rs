@@ -7,14 +7,12 @@ use std::{
 
 use anyhow::{Context, Result};
 
-use super::helper::program;
-use crate::{constant::MODEL, platform::install_command};
-
 enum Msg {
     Line(String),
-    Done(Vec<String>),
+    Done(Result<String, String>), // Ok = success text, Err = failure title
 }
 
+/// A command running in the background. Knows nothing about Ollama or Zed.
 pub struct Job {
     rx: Receiver<Msg>,
     last: String,
@@ -22,28 +20,13 @@ pub struct Job {
 }
 
 impl Job {
-    pub fn download() -> Result<Self> {
-        let ollama = program().context("Ollama not found. Run Install Ollama first.")?;
-        let mut cmd = Command::new(ollama);
-        cmd.args(["pull", MODEL]);
-        Self::spawn(
-            cmd,
-            &format!("Downloading {MODEL}"),
-            &format!("{MODEL} downloaded"),
-            None,
-        )
-    }
-
-    pub fn install(password: Option<String>) -> Result<Self> {
-        Self::spawn(
-            install_command(),
-            "Installing Ollama",
-            "Ollama installed. Next: Download Qwen Model",
-            password.map(|p| format!("{p}\n")),
-        )
-    }
-
-    fn spawn(mut cmd: Command, label: &str, ok_msg: &str, input: Option<String>) -> Result<Self> {
+    /// Runs `cmd` in the background. `input` is written once to its stdin (a password).
+    pub fn start(
+        mut cmd: Command,
+        label: &str,
+        ok_msg: &str,
+        input: Option<String>,
+    ) -> Result<Self> {
         let stdin = if input.is_some() {
             Stdio::piped()
         } else {
@@ -72,12 +55,12 @@ impl Job {
             let ok = child.wait().map(|s| s.success()).unwrap_or(false);
             let _ = t1.join();
             let _ = t2.join();
-            let msg = if ok {
-                vec![format!("✓ {ok_msg}")]
+            let result = if ok {
+                Ok(ok_msg)
             } else {
-                vec![format!("✗ {label} failed")]
+                Err(format!("{label} failed"))
             };
-            let _ = tx.send(Msg::Done(msg));
+            let _ = tx.send(Msg::Done(result));
         });
 
         Ok(Self {
@@ -87,11 +70,19 @@ impl Job {
         })
     }
 
+    /// Reads new output. Returns true once the command has ended.
     pub fn poll(&mut self) -> bool {
         loop {
             match self.rx.try_recv() {
                 Ok(Msg::Line(line)) => self.last = line,
-                Ok(Msg::Done(lines)) => self.done = Some(lines),
+                Ok(Msg::Done(Ok(msg))) => self.done = Some(vec![format!("✓ {msg}")]),
+                Ok(Msg::Done(Err(msg))) => {
+                    let mut lines = vec![format!("✗ {msg}")];
+                    if !self.last.is_empty() {
+                        lines.push(format!("  {}", self.last)); // the reason
+                    }
+                    self.done = Some(lines);
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.done.get_or_insert_with(|| vec!["✗ job failed".into()]);
@@ -120,7 +111,7 @@ fn pump(mut src: impl Read + Send + 'static, tx: Sender<Msg>) -> thread::JoinHan
         let mut buf = [0u8; 1024];
         let mut line = Vec::new();
         let flush = |b: &mut Vec<u8>| {
-            let s = String::from_utf8_lossy(b).trim().to_string();
+            let s = strip_ansi(&String::from_utf8_lossy(b)).trim().to_string();
             b.clear();
             if !s.is_empty() {
                 let _ = tx.send(Msg::Line(s));
@@ -140,4 +131,24 @@ fn pump(mut src: impl Read + Send + 'static, tx: Sender<Msg>) -> thread::JoinHan
         }
         flush(&mut line);
     })
+}
+
+/// Removes terminal colour/cursor codes like ESC[?25l.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+        } else if chars.peek() == Some(&'[') {
+            chars.next();
+            for n in chars.by_ref() {
+                if ('@'..='~').contains(&n) {
+                    break; // the final byte ends the code
+                }
+            }
+        }
+    }
+    out
 }

@@ -1,12 +1,11 @@
 mod appsetting_file;
-pub mod diagnostics;
+mod diagnostics;
 mod helper;
-mod jobs;
 mod ollama;
 pub mod zed;
 
-pub use jobs::Job;
-pub use ollama::model_installed;
+pub use diagnostics::diagnostics;
+pub use ollama::{download_job, install_job, model_installed};
 
 pub fn ollama_installed() -> bool {
     match helper::program() {

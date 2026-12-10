@@ -1,8 +1,10 @@
 use ratatui::crossterm::event::KeyCode;
 
+use crate::jobs::Job;
 use crate::{
     action::{
-        Job, diagnostics::diagnostics, model_installed, ollama_installed, zed::configure_zed,
+        diagnostics, download_job, install_job, model_installed, ollama_installed,
+        zed::configure_zed,
     },
     constant::{MENU, MODEL},
     platform::needs_password,
@@ -81,7 +83,7 @@ impl App {
                     self.mode = Mode::Password(String::new());
                     self.show_password_prompt();
                 }
-                false => self.begin(Job::install(None)),
+                false => self.begin(install_job(None)),
             },
         }
     }
@@ -105,7 +107,7 @@ impl App {
             KeyCode::Enter => {
                 let typed = std::mem::take(password);
                 self.mode = Mode::Menu;
-                self.begin(Job::install(Some(typed)));
+                self.begin(install_job(Some(typed)));
                 return;
             }
             _ => {}
@@ -130,7 +132,7 @@ impl App {
     fn download(&mut self) {
         match model_installed() {
             true => self.output = vec![format!("✓ {MODEL} is already downloaded")],
-            false => self.begin(Job::download()),
+            false => self.begin(download_job()),
         }
     }
 
