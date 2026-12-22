@@ -1,18 +1,17 @@
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
-    thread,
+    thread::{self, JoinHandle, spawn},
 };
 
 use anyhow::{Context, Result};
 
 enum Msg {
     Line(String),
-    Done(Result<String, String>), // Ok = success text, Err = failure title
+    Done(Result<String, String>),
 }
 
-/// A command running in the background. Knows nothing about Ollama or Zed.
 pub struct Job {
     rx: Receiver<Msg>,
     last: String,
@@ -20,18 +19,17 @@ pub struct Job {
 }
 
 impl Job {
-    /// Runs `cmd` in the background. `input` is written once to its stdin (a password).
     pub fn start(
         mut cmd: Command,
         label: &str,
         ok_msg: &str,
         input: Option<String>,
     ) -> Result<Self> {
-        let stdin = if input.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
+        let stdin = match input {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
         };
+
         let mut child = cmd
             .stdin(stdin)
             .stdout(Stdio::piped())
@@ -39,26 +37,27 @@ impl Job {
             .spawn()
             .with_context(|| format!("could not start {label}"))?;
 
-        if let (Some(text), Some(mut pipe)) = (input, child.stdin.take()) {
-            let _ = pipe.write_all(text.as_bytes());
+        match (input, child.stdin.take()) {
+            (Some(text), Some(mut pipe)) => {
+                let _ = pipe.write_all(text.as_bytes());
+            }
+            _ => {}
         }
 
         let (tx, rx) = mpsc::channel();
-        let out = child.stdout.take().context("no stdout")?;
-        let err = child.stderr.take().context("no stderr")?;
+        let out = child.stdout.take().map(|r| spawn_pump(r, tx.clone()));
+        let err = child.stderr.take().map(|r| spawn_pump(r, tx.clone()));
         let label = label.to_string();
         let ok_msg = ok_msg.to_string();
 
-        thread::spawn(move || {
-            let t1 = pump(out, tx.clone());
-            let t2 = pump(err, tx.clone());
-            let ok = child.wait().map(|s| s.success()).unwrap_or(false);
-            let _ = t1.join();
-            let _ = t2.join();
-            let result = if ok {
-                Ok(ok_msg)
-            } else {
-                Err(format!("{label} failed"))
+        spawn(move || {
+            let status = child.wait();
+            join_pump(out);
+            join_pump(err);
+
+            let result = match status {
+                Ok(s) if s.success() => Ok(ok_msg),
+                _ => Err(format!("{label} failed")),
             };
             let _ = tx.send(Msg::Done(result));
         });
@@ -70,7 +69,6 @@ impl Job {
         })
     }
 
-    /// Reads new output. Returns true once the command has ended.
     pub fn poll(&mut self) -> bool {
         loop {
             match self.rx.try_recv() {
@@ -79,7 +77,7 @@ impl Job {
                 Ok(Msg::Done(Err(msg))) => {
                     let mut lines = vec![format!("✗ {msg}")];
                     if !self.last.is_empty() {
-                        lines.push(format!("  {}", self.last)); // the reason
+                        lines.push(format!("  {}", self.last));
                     }
                     self.done = Some(lines);
                 }
@@ -94,61 +92,59 @@ impl Job {
     }
 
     pub fn lines(&self) -> Vec<String> {
-        if let Some(lines) = &self.done {
-            return lines.clone();
+        match &self.done {
+            Some(l) => l.clone(),
+            None if self.last.is_empty() => vec![" starting...".into()],
+            None => vec![format!(" {}", self.last)],
         }
-        let progress = if self.last.is_empty() {
-            "starting..."
-        } else {
-            &self.last
-        };
-        vec![format!("  {progress}")]
     }
 }
 
-fn pump(mut src: impl Read + Send + 'static, tx: Sender<Msg>) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut buf = [0u8; 1024];
-        let mut line = Vec::new();
-        let flush = |b: &mut Vec<u8>| {
-            let s = strip_ansi(&String::from_utf8_lossy(b)).trim().to_string();
-            b.clear();
-            if !s.is_empty() {
-                let _ = tx.send(Msg::Line(s));
-            }
-        };
-        while let Ok(n) = src.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            for &byte in &buf[..n] {
-                if matches!(byte, b'\r' | b'\n') {
-                    flush(&mut line);
-                } else {
-                    line.push(byte);
-                }
-            }
-        }
-        flush(&mut line);
-    })
-}
-
-/// Removes terminal colour/cursor codes like ESC[?25l.
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::new();
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
 
     while let Some(c) = chars.next() {
-        if c != '\u{1b}' {
-            out.push(c);
-        } else if chars.peek() == Some(&'[') {
-            chars.next();
-            for n in chars.by_ref() {
-                if ('@'..='~').contains(&n) {
-                    break; // the final byte ends the code
-                }
+        match c {
+            '\u{1b}' if chars.next_if_eq(&'[').is_some() => {
+                chars.find(|n| ('@'..='~').contains(n));
             }
+            _ => out.push(c),
         }
     }
     out
+}
+
+fn spawn_pump<R: Read + Send + 'static>(src: R, tx: Sender<Msg>) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(src);
+        let mut buf = Vec::new();
+
+        loop {
+            buf.clear();
+            let bytes = match reader.read_until(b'\n', &mut buf) {
+                Ok(n) if n > 0 => n,
+                _ => break,
+            };
+
+            for part in buf[..bytes].split(|&b| b == b'\r') {
+                let cleaned = strip_ansi(&String::from_utf8_lossy(part));
+                match cleaned.trim() {
+                    "" => {}
+                    line => {
+                        let _ = tx.send(Msg::Line(line.to_string()));
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn join_pump(handle: Option<JoinHandle<()>>) {
+    match handle {
+        Some(h) => {
+            let _ = h.join();
+        }
+        None => {}
+    }
 }

@@ -2,9 +2,7 @@ use std::{path::PathBuf, process::Command};
 
 use dirs::{config_dir, data_local_dir};
 
-pub fn needs_password() -> bool {
-    false
-}
+pub const ZED_COMMANDS: &[&str] = &["zed"];
 
 pub fn install_command() -> Command {
     let mut c = Command::new("powershell");
@@ -25,12 +23,9 @@ pub fn ollama_fallback() -> Option<PathBuf> {
         .join("Ollama.exe");
     path.exists().then_some(path)
 }
-
 pub fn zed_config_dir() -> Option<PathBuf> {
     config_dir().map(|m| m.join("Zed"))
 }
-
-pub const ZED_COMMANDS: &[&str] = &["zed"];
 
 pub fn zed_fallback() -> Option<PathBuf> {
     let path = data_local_dir()?
