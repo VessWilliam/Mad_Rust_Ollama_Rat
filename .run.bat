@@ -1,1 +1,1 @@
-cargo run main.rs
+cargo watch -x run
