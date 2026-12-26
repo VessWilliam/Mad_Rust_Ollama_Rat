@@ -1,11 +1,13 @@
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{ErrorKind::Interrupted, Read, Write},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
     thread::{self, JoinHandle, spawn},
 };
 
 use anyhow::{Context, Result};
+
+const BAR_WIDTH: usize = 20;
 
 enum Msg {
     Line(String),
@@ -15,6 +17,7 @@ enum Msg {
 pub struct Job {
     rx: Receiver<Msg>,
     last: String,
+    progress: Option<f32>,
     done: Option<Vec<String>>,
 }
 
@@ -39,66 +42,141 @@ impl Job {
 
         match (input, child.stdin.take()) {
             (Some(text), Some(mut pipe)) => {
-                let _ = pipe.write_all(text.as_bytes());
+                pipe.write_all(text.as_bytes())?;
             }
             _ => {}
         }
 
         let (tx, rx) = mpsc::channel();
+
         let out = child.stdout.take().map(|r| spawn_pump(r, tx.clone()));
         let err = child.stderr.take().map(|r| spawn_pump(r, tx.clone()));
+
         let label = label.to_string();
         let ok_msg = ok_msg.to_string();
 
         spawn(move || {
             let status = child.wait();
+
             join_pump(out);
             join_pump(err);
 
             let result = match status {
                 Ok(s) if s.success() => Ok(ok_msg),
-                _ => Err(format!("{label} failed")),
+                Ok(s) => Err(format!("{label} failed (exit code: {:?})", s.code())),
+                Err(e) => Err(format!("{label} failed: {e}")),
             };
+
             let _ = tx.send(Msg::Done(result));
         });
 
         Ok(Self {
             rx,
             last: String::new(),
+            progress: None,
             done: None,
         })
     }
 
+    // ---------- Poll Background Job ----------
+
     pub fn poll(&mut self) -> bool {
         loop {
             match self.rx.try_recv() {
-                Ok(Msg::Line(line)) => self.last = line,
-                Ok(Msg::Done(Ok(msg))) => self.done = Some(vec![format!("✓ {msg}")]),
+                Ok(Msg::Line(line)) => {
+                    self.progress = match parse_percent(&line) {
+                        Some(percent) => Some(percent),
+                        None => self.progress,
+                    };
+
+                    self.last = line;
+                }
+
+                Ok(Msg::Done(Ok(msg))) => {
+                    self.progress = Some(100.0);
+                    self.done = Some(vec![format!("✓ {msg}")]);
+                }
+
                 Ok(Msg::Done(Err(msg))) => {
                     let mut lines = vec![format!("✗ {msg}")];
-                    if !self.last.is_empty() {
-                        lines.push(format!("  {}", self.last));
+
+                    match self.last.is_empty() {
+                        true => {}
+                        false => lines.push(format!("  {}", self.last)),
                     }
+
                     self.done = Some(lines);
                 }
+
                 Err(TryRecvError::Empty) => break,
+
                 Err(TryRecvError::Disconnected) => {
                     self.done.get_or_insert_with(|| vec!["✗ job failed".into()]);
                     break;
                 }
             }
         }
+
         self.done.is_some()
     }
 
+    // ---------- Display Output ----------
+
     pub fn lines(&self) -> Vec<String> {
         match &self.done {
-            Some(l) => l.clone(),
-            None if self.last.is_empty() => vec![" starting...".into()],
-            None => vec![format!(" {}", self.last)],
+            Some(lines) => lines.clone(),
+
+            None => match self.progress {
+                Some(percent) => {
+                    vec![format_progress(percent)]
+                }
+
+                None => match self.last.is_empty() {
+                    true => vec!["Starting...".into()],
+                    false => vec![format!(" {}", self.last)],
+                },
+            },
         }
     }
 }
+
+// ---------- Parse Percentage ----------
+
+fn parse_percent(line: &str) -> Option<f32> {
+    for part in line.split_whitespace() {
+        let value = match part.strip_suffix('%') {
+            Some(value) => value,
+            None => continue,
+        };
+
+        let percent = match value.parse::<f32>() {
+            Ok(percent) => percent,
+            Err(_) => continue,
+        };
+
+        match (percent.is_finite(), (0.0..=100.0).contains(&percent)) {
+            (true, true) => return Some(percent),
+            _ => {}
+        }
+    }
+
+    None
+}
+
+// ---------- Format Progress Bar ----------
+
+fn format_progress(percent: f32) -> String {
+    let filled = ((percent / 100.0) * BAR_WIDTH as f32).round() as usize;
+
+    let filled = filled.min(BAR_WIDTH);
+    let empty = BAR_WIDTH - filled;
+
+    let bar = format!("{}{}", "█".repeat(filled), "░".repeat(empty),);
+
+    format!("[{bar}] {percent:.1}%")
+}
+
+// ---------- Remove ANSI Codes ----------
 
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -109,42 +187,66 @@ pub fn strip_ansi(s: &str) -> String {
             '\u{1b}' if chars.next_if_eq(&'[').is_some() => {
                 chars.find(|n| ('@'..='~').contains(n));
             }
+
             _ => out.push(c),
         }
     }
+
     out
 }
 
-fn spawn_pump<R: Read + Send + 'static>(src: R, tx: Sender<Msg>) -> JoinHandle<()> {
+// ---------- Capture Process Output ----------
+
+fn spawn_pump<R: Read + Send + 'static>(mut src: R, tx: Sender<Msg>) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut reader = BufReader::new(src);
+        let mut chunk = [0u8; 1024];
         let mut buf = Vec::new();
 
         loop {
-            buf.clear();
-            let bytes = match reader.read_until(b'\n', &mut buf) {
-                Ok(n) if n > 0 => n,
-                _ => break,
+            let size = match src.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(size) => size,
+                Err(e) if e.kind() == Interrupted => continue,
+                Err(_) => break,
             };
 
-            for part in buf[..bytes].split(|&b| b == b'\r') {
-                let cleaned = strip_ansi(&String::from_utf8_lossy(part));
-                match cleaned.trim() {
-                    "" => {}
-                    line => {
-                        let _ = tx.send(Msg::Line(line.to_string()));
-                    }
+            for &byte in &chunk[..size] {
+                match byte {
+                    b'\n' | b'\r' => send_line(&mut buf, &tx),
+                    _ => buf.push(byte),
                 }
             }
         }
+
+        send_line(&mut buf, &tx);
     })
 }
+
+fn send_line(buf: &mut Vec<u8>, tx: &Sender<Msg>) {
+    if buf.is_empty() {
+        return;
+    }
+
+    let cleaned = strip_ansi(&String::from_utf8_lossy(buf));
+
+    match cleaned.trim().is_empty() {
+        true => {}
+        false => {
+            let _ = tx.send(Msg::Line(cleaned.trim().to_string()));
+        }
+    }
+
+    buf.clear();
+}
+
+// ---------- Join Threads ----------
 
 fn join_pump(handle: Option<JoinHandle<()>>) {
     match handle {
         Some(h) => {
             let _ = h.join();
         }
+
         None => {}
     }
 }
